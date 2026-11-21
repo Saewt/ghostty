@@ -3640,6 +3640,85 @@ pub fn selectOutput(self: *Screen, pin: Pin) ?Selection {
     return .init(hl.start, hl.end, false);
 }
 
+/// The output of the most recently completed command, found from the
+/// shell integration prompt marks. See `lastCommandOutput`.
+pub const LastCommandOutput = union(enum) {
+    /// No completed command could be found: shell integration is off,
+    /// no command has finished since the first prompt, or the marks
+    /// were lost.
+    unavailable,
+
+    /// The command finished without printing anything.
+    empty,
+
+    /// The output of the command. The selection is untracked and only
+    /// valid until the screen is modified, so read it under the same lock.
+    /// `truncated` is set when the start of the output was removed from
+    /// scrollback (its prompt is gone but rows were removed above it).
+    output: struct {
+        sel: Selection,
+        truncated: bool,
+    },
+};
+
+/// Find the output of the most recently completed command.
+///
+/// The command whose prompt contains the cursor is either still running
+/// (the cursor is in its output) or not started yet (the cursor is in its
+/// prompt or input). Either way the most recent *completed* command is the
+/// one belonging to the prompt before it. This reads the screen only: the
+/// selection and the viewport are left alone.
+pub fn lastCommandOutput(self: *Screen) LastCommandOutput {
+    const cursor_pin = self.cursor.page_pin.*;
+
+    var it = cursor_pin.promptIterator(.left_up, null);
+
+    // The prompt the cursor belongs to. Without one, there are no marks
+    // to work from.
+    const current = it.next() orelse return .unavailable;
+
+    const previous = it.next() orelse {
+        // The previous prompt is gone. If rows were removed from the top
+        // of the screen and output remains above the current prompt, that
+        // output is the tail of a command whose prompt was pruned.
+        if (self.pages.top_rows_removed == 0) return .unavailable;
+        const start_pin = self.pages.getTopLeft(.screen);
+        var end_pin = current.up(1) orelse return .unavailable;
+        end_pin.x = end_pin.node.cols() - 1;
+
+        var cell_it = end_pin.cellIterator(.left_up, start_pin);
+        while (cell_it.next()) |p| {
+            const cell = p.rowAndCell().cell;
+            if (cell.semantic_content != .output) continue;
+            if (!cell.hasText()) continue;
+            return .{ .output = .{
+                .sel = .init(start_pin, p, false),
+                .truncated = true,
+            } };
+        }
+
+        return .unavailable;
+    };
+
+    var hl = self.pages.highlightSemanticContent(
+        previous,
+        .output,
+    ) orelse return .empty;
+
+    // Trim trailing whitespace, as selectOutput does.
+    var cell_it = hl.end.cellIterator(.left_up, hl.start);
+    while (cell_it.next()) |p| {
+        const cell = p.rowAndCell().cell;
+        hl.end = p;
+        if (cell.hasText()) break;
+    }
+
+    return .{ .output = .{
+        .sel = .init(hl.start, hl.end, false),
+        .truncated = false,
+    } };
+}
+
 pub const LineIterator = struct {
     screen: *const Screen,
     current: ?Pin = null,
@@ -10966,6 +11045,161 @@ test "Screen: selectOutput" {
             .x = 5,
             .y = 8,
         } }).?) == null);
+    }
+}
+
+test "Screen: lastCommandOutput while the shell waits at a prompt" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 15, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.testWriteString("true\n");
+    s.cursorSetSemanticContent(.output);
+    try s.testWriteString("first\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.testWriteString("false\n");
+    s.cursorSetSemanticContent(.output);
+    try s.testWriteString("second\n");
+    try s.testWriteString("lines\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+
+    switch (s.lastCommandOutput()) {
+        .output => |out| {
+            try testing.expect(!out.truncated);
+            const contents = try s.selectionString(alloc, .{ .sel = out.sel, .trim = false });
+            defer alloc.free(contents);
+            try testing.expectEqualStrings("second\nlines", contents);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Reading the output leaves the selection alone.
+    try testing.expect(s.selection == null);
+}
+
+test "Screen: lastCommandOutput while a command is running" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 15, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.testWriteString("done\n");
+    s.cursorSetSemanticContent(.output);
+    try s.testWriteString("finished\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.testWriteString("run\n");
+    s.cursorSetSemanticContent(.output);
+    try s.testWriteString("partial");
+
+    switch (s.lastCommandOutput()) {
+        .output => |out| {
+            const contents = try s.selectionString(alloc, .{ .sel = out.sel, .trim = false });
+            defer alloc.free(contents);
+            try testing.expectEqualStrings("finished", contents);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "Screen: lastCommandOutput for a command without output" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 15, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.testWriteString("true\n");
+    s.cursorSetSemanticContent(.output);
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+
+    try testing.expect(s.lastCommandOutput() == .empty);
+}
+
+test "Screen: lastCommandOutput without shell integration" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 5, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    try s.testWriteString("plain\noutput\n");
+    try testing.expect(s.lastCommandOutput() == .unavailable);
+}
+
+test "Screen: lastCommandOutput at the first prompt" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 5, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // Output printed before the first prompt (a login banner) is not a
+    // command's output.
+    try s.testWriteString("banner\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+
+    try testing.expect(s.lastCommandOutput() == .unavailable);
+}
+
+test "Screen: lastCommandOutput reports output whose prompt was erased" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 3, .max_scrollback_bytes = null });
+    defer s.deinit();
+
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+    try s.testWriteString("seq\n");
+    s.cursorSetSemanticContent(.output);
+    try s.testWriteString("1\n2\n3\n4\n5\n");
+
+    // Erase the history that holds the prompt and the first lines.
+    s.eraseHistory(null);
+    try testing.expect(s.pages.top_rows_removed > 0);
+
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("$ ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+
+    switch (s.lastCommandOutput()) {
+        .output => |out| {
+            try testing.expect(out.truncated);
+            const contents = try s.selectionString(alloc, .{ .sel = out.sel, .trim = false });
+            defer alloc.free(contents);
+            try testing.expect(std.mem.endsWith(u8, contents, "5"));
+            try testing.expect(!std.mem.startsWith(u8, contents, "1"));
+        },
+        else => return error.TestUnexpectedResult,
     }
 }
 

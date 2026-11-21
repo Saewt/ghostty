@@ -1976,6 +1976,60 @@ pub const CAPI = struct {
         return true;
     }
 
+    // ghostty_command_output_e
+    const CommandOutput = enum(c_int) {
+        unavailable = 0,
+        empty = 1,
+        complete = 2,
+        truncated = 3,
+    };
+
+    /// Read the output of the most recently completed command, found from
+    /// the shell integration prompt marks of the primary screen. `result`
+    /// holds text only for `complete` and `truncated`; free it with
+    /// ghostty_surface_free_text. The selection and viewport are left
+    /// alone.
+    export fn ghostty_surface_read_last_command_output(
+        surface: *Surface,
+        result: *Text,
+    ) CommandOutput {
+        result.* = .{
+            .tl_px_x = -1,
+            .tl_px_y = -1,
+            .offset_start = 0,
+            .offset_len = 0,
+            .text = null,
+            .text_len = 0,
+        };
+
+        const core_surface = &surface.core_surface;
+        core_surface.renderer_state.mutex.lockUncancelable(global.io());
+        defer core_surface.renderer_state.mutex.unlock(global.io());
+
+        // A full-screen program on the alternate screen does not hide the
+        // shell's history, which stays on the primary screen.
+        const screen = core_surface.io.terminal.screens.get(.primary) orelse
+            return .unavailable;
+
+        const found = switch (screen.lastCommandOutput()) {
+            .unavailable => return .unavailable,
+            .empty => return .empty,
+            .output => |v| v,
+        };
+
+        const text = screen.selectionString(global.alloc(), .{
+            .sel = found.sel,
+            .trim = false,
+        }) catch |err| {
+            log.warn("error reading last command output err={}", .{err});
+            return .unavailable;
+        };
+
+        result.text = text.ptr;
+        result.text_len = text.len;
+        return if (found.truncated) .truncated else .complete;
+    }
+
     export fn ghostty_surface_free_text(_: *Surface, ptr: *Text) void {
         ptr.deinit();
     }

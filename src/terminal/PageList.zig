@@ -456,6 +456,12 @@ limits: Limits,
 /// specifically for scrollbar information so we can have the total size.
 total_rows: usize,
 
+/// The number of rows ever removed from the top of the screen, by
+/// scrollback pruning or by erasing history. Content above the first
+/// remaining row is gone once this is non-zero, so callers that walk
+/// semantic prompts can tell a pruned command from one that never existed.
+top_rows_removed: usize = 0,
+
 /// The list of tracked pins. These are kept up to date automatically.
 tracked_pins: PinSet,
 
@@ -4212,6 +4218,7 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
 
         // Decrease our total row count from the pruned page
         self.total_rows -= first.rows();
+        self.top_rows_removed += first.rows();
 
         // If our total row count is now less than our required
         // rows then we can't prune. The "+ 1" is because we'll add one
@@ -5806,6 +5813,7 @@ fn eraseRows(
 
     // Update our total row count
     self.total_rows -= erased;
+    if (tl_pt != .active) self.top_rows_removed += erased;
 
     // If we deleted active, we need to regrow because one of our invariants
     // is that we always have full active space.
@@ -7284,6 +7292,7 @@ const Limits = struct {
             // by paths that already adjusted total_rows.
             pagelist.erasePage(first);
             pagelist.total_rows -= first_rows;
+            pagelist.top_rows_removed += first_rows;
             removed += first_rows;
         }
 
