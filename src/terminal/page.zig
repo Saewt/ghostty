@@ -898,6 +898,11 @@ pub const Page = struct {
                 copy.hyperlink = dst_row.hyperlink;
                 copy.styled = dst_row.styled;
                 copy.dirty |= dst_row.dirty;
+
+                // The kept part may have placeholders. Like styled, this
+                // may overestimate, which only costs the renderer a scan.
+                copy.kitty_virtual_placeholder = dst_row.kitty_virtual_placeholder or
+                    src_row.kitty_virtual_placeholder;
             }
 
             // Our cell offset remains the same
@@ -4062,6 +4067,51 @@ test "Page verifyIntegrity zero cols" {
         Page.IntegrityError.ZeroColCount,
         page.verifyIntegrity(testing.allocator),
     );
+}
+
+test "Page cloneRowFrom partial keeps kitty placeholder flag" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    var src = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer src.deinit();
+    var dst = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer dst.deinit();
+
+    // A placeholder in the kept part of the destination: the flag stays.
+    {
+        const rac = dst.getRowAndCell(0, 0);
+        rac.cell.* = .init(kitty.graphics.unicode.placeholder);
+        rac.row.kitty_virtual_placeholder = true;
+    }
+    try dst.clonePartialRowFrom(&src, dst.getRow(0), src.getRow(0), 2, 8);
+    try testing.expect(dst.getRow(0).kitty_virtual_placeholder);
+    try testing.expectEqual(
+        kitty.graphics.unicode.placeholder,
+        dst.getRowAndCell(0, 0).cell.codepoint(),
+    );
+
+    // A placeholder in the copied part of the source: the flag is set.
+    {
+        const rac = src.getRowAndCell(4, 1);
+        rac.cell.* = .init(kitty.graphics.unicode.placeholder);
+        rac.row.kitty_virtual_placeholder = true;
+    }
+    try dst.clonePartialRowFrom(&src, dst.getRow(1), src.getRow(1), 2, 8);
+    try testing.expect(dst.getRow(1).kitty_virtual_placeholder);
+
+    // No placeholders on either side: the flag stays clear.
+    try dst.clonePartialRowFrom(&src, dst.getRow(2), src.getRow(2), 2, 8);
+    try testing.expect(!dst.getRow(2).kitty_virtual_placeholder);
+
+    try dst.verifyIntegrity(testing.allocator);
 }
 
 test "Page exactRowCapacity empty rows" {
