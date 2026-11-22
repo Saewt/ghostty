@@ -3675,9 +3675,19 @@ pub fn lastCommandOutput(self: *Screen) LastCommandOutput {
 
     // The prompt the cursor belongs to. Without one, there are no marks
     // to work from.
-    const current = it.next() orelse return .unavailable;
+    var current = it.next() orelse return .unavailable;
 
-    const previous = it.next() orelse {
+    // The prompt before it. A multi-line prompt can mark more than one of
+    // its rows as a prompt start: zsh marks the first line with OSC 133;A
+    // and, when a theme rewrote PS1, the input line with 133;P;k=i. A
+    // prompt row with no input or output between it and the next prompt is
+    // part of that prompt, so keep walking up past it.
+    const found_previous: ?Pin = previous: while (it.next()) |candidate| {
+        if (self.hasCommandContent(candidate, current)) break :previous candidate;
+        current = candidate;
+    } else null;
+
+    const previous = found_previous orelse {
         // The previous prompt is gone. If rows were removed from the top
         // of the screen and output remains above the current prompt, that
         // output is the tail of a command whose prompt was pruned.
@@ -3717,6 +3727,26 @@ pub fn lastCommandOutput(self: *Screen) LastCommandOutput {
         .sel = .init(hl.start, hl.end, false),
         .truncated = false,
     } };
+}
+
+/// Whether any input or output text lies between the prompt row `start`
+/// and the row above the prompt row `next`.
+fn hasCommandContent(self: *const Screen, start: Pin, next: Pin) bool {
+    _ = self;
+    var end = next.up(1) orelse return false;
+    end.x = end.node.cols() - 1;
+
+    var it = start.left(start.x).cellIterator(.right_down, end);
+    while (it.next()) |p| {
+        const cell = p.rowAndCell().cell;
+        switch (cell.semantic_content) {
+            .prompt => {},
+            .input, .output => if (cell.hasText()) return true,
+        }
+        if (p.eql(end)) break;
+    }
+
+    return false;
 }
 
 pub const LineIterator = struct {
@@ -11113,6 +11143,44 @@ test "Screen: lastCommandOutput while a command is running" {
             const contents = try s.selectionString(alloc, .{ .sel = out.sel, .trim = false });
             defer alloc.free(contents);
             try testing.expectEqualStrings("finished", contents);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "Screen: lastCommandOutput with a prompt marked on two rows" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 20, .rows = 15, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // zsh with a themed two-line prompt: 133;A on the first line and
+    // 133;P;k=i on the input line, both starting a prompt row.
+    for ([_][]const u8{ "first", "second" }) |word| {
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("user@host ~\n");
+        s.cursorSetSemanticContent(.{ .prompt = .initial });
+        try s.testWriteString("% ");
+        s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+        try s.testWriteString("print\n");
+        s.cursorSetSemanticContent(.output);
+        try s.testWriteString(word);
+        try s.testWriteString("\nline two\n");
+    }
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("user@host ~\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("% ");
+    s.cursorSetSemanticContent(.{ .input = .clear_explicit });
+
+    switch (s.lastCommandOutput()) {
+        .output => |out| {
+            try testing.expect(!out.truncated);
+            const contents = try s.selectionString(alloc, .{ .sel = out.sel, .trim = false });
+            defer alloc.free(contents);
+            try testing.expectEqualStrings("second\nline two", contents);
         },
         else => return error.TestUnexpectedResult,
     }
