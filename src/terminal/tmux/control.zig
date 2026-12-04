@@ -237,7 +237,7 @@ pub const Parser = struct {
                 usize,
                 line[@intCast(starts[1])..@intCast(ends[1])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
             const data = line[@intCast(starts[2])..@intCast(ends[2])];
 
             // Important: do not clear buffer here since name points to it
@@ -268,7 +268,7 @@ pub const Parser = struct {
                 usize,
                 line[@intCast(starts[1])..@intCast(ends[1])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
             const name = line[@intCast(starts[2])..@intCast(ends[2])];
 
             // Important: do not clear buffer here since name points to it
@@ -308,7 +308,7 @@ pub const Parser = struct {
                 usize,
                 line[@intCast(starts[1])..@intCast(ends[1])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
             const layout = line[@intCast(starts[2])..@intCast(ends[2])];
             const visible_layout = line[@intCast(starts[3])..@intCast(ends[3])];
             const raw_flags = line[@intCast(starts[4])..@intCast(ends[4])];
@@ -346,7 +346,7 @@ pub const Parser = struct {
                 usize,
                 line[@intCast(starts[1])..@intCast(ends[1])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
 
             self.buffer.clearRetainingCapacity();
             self.state = .idle;
@@ -376,7 +376,7 @@ pub const Parser = struct {
                 usize,
                 line[@intCast(starts[1])..@intCast(ends[1])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
             const name = line[@intCast(starts[2])..@intCast(ends[2])];
 
             // Important: do not clear buffer here since name points to it
@@ -407,12 +407,12 @@ pub const Parser = struct {
                 usize,
                 line[@intCast(starts[1])..@intCast(ends[1])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
             const pane_id = std.fmt.parseInt(
                 usize,
                 line[@intCast(starts[2])..@intCast(ends[2])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
 
             self.buffer.clearRetainingCapacity();
             self.state = .idle;
@@ -469,7 +469,7 @@ pub const Parser = struct {
                 usize,
                 line[@intCast(starts[2])..@intCast(ends[2])],
                 10,
-            ) catch unreachable;
+            ) catch break :cmd;
             const name = line[@intCast(starts[3])..@intCast(ends[3])];
 
             // Important: do not clear buffer here since client/name point to it
@@ -767,6 +767,38 @@ test "tmux output" {
     try testing.expect(n == .output);
     try testing.expectEqual(42, n.output.pane_id);
     try testing.expectEqualStrings("foo bar baz", n.output.data);
+}
+
+test "tmux ignores notifications with ids too large for usize" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // One digit more than the largest 64-bit usize. The notification
+    // regexes accept any number of digits, so parsing the id can overflow.
+    const big = "184467440737095516160";
+    const lines = [_][]const u8{
+        "%output %" ++ big ++ " data",
+        "%session-changed $" ++ big ++ " foo",
+        "%layout-change @" ++ big ++ " abcd,80x24,0,0,0 abcd,80x24,0,0,0 *",
+        "%window-add @" ++ big,
+        "%window-renamed @" ++ big ++ " foo",
+        "%window-pane-changed @" ++ big ++ " %1",
+        "%window-pane-changed @1 %" ++ big,
+        "%client-session-changed /dev/pts/1 $" ++ big ++ " foo",
+    };
+
+    var c: Parser = .{ .buffer = .init(alloc) };
+    defer c.deinit();
+    for (lines) |line| {
+        for (line) |byte| try testing.expect(try c.put(byte) == null);
+        try testing.expect(try c.put('\n') == null);
+    }
+
+    // The parser keeps working after ignoring them.
+    for ("%window-add @7") |byte| try testing.expect(try c.put(byte) == null);
+    const n = (try c.put('\n')).?;
+    try testing.expect(n == .window_add);
+    try testing.expectEqual(7, n.window_add.id);
 }
 
 test "tmux session-changed" {
