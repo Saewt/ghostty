@@ -3728,7 +3728,6 @@ test "Page clonePartialRowFromLossy drops only what doesn't fit" {
         .rows = 1,
         .styles = 64,
         .hyperlink_bytes = 64 * @sizeOf(hyperlink.Set.Item),
-        .hyperlink_cells = 64,
         .string_bytes = 8192,
         .grapheme_bytes = 64 * grapheme_chunk,
     };
@@ -3741,7 +3740,7 @@ test "Page clonePartialRowFromLossy drops only what doesn't fit" {
         const rac = page.getRowAndCell(x, 0);
         rac.cell.* = .init(@intCast('A' + x));
         rac.cell.style_id = try page.styles.add(page.memory, .{
-            .fg_color = .palette(@intCast(x)),
+            .fg_color = .{ .palette = @intCast(x) },
         });
         rac.row.styled = true;
         const uri = try std.fmt.bufPrint(&uri_buf, "https://example.com/{d:0>200}", .{x});
@@ -3779,15 +3778,6 @@ test "Page clonePartialRowFromLossy drops only what doesn't fit" {
                 break :cap cap;
             },
             .err = error.HyperlinkSetOutOfMemory,
-            .short = .hyperlink,
-        },
-        .{
-            .cap = cap: {
-                var cap = roomy;
-                cap.hyperlink_cells = 8;
-                break :cap cap;
-            },
-            .err = error.HyperlinkMapOutOfMemory,
             .short = .hyperlink,
         },
         .{

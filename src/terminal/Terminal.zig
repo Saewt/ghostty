@@ -18659,3 +18659,53 @@ test "Terminal: row shift into a page with a full hyperlink set" {
         try testing.expectEqual(link_cells_before, link_cells);
     }
 }
+
+test "Terminal: reflow across a page with a full hyperlink set" {
+    const alloc = testing.allocator;
+    var t: Terminal = try .init(testing.io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = null,
+        .max_scrollback_lines = 100_000,
+    });
+    defer t.deinit(alloc);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    const pages = &t.screens.active.pages;
+
+    // Ghostty 1.4 grows the link set and map together by doubling.
+    // Fill the first set up to its last usable entry before reflow.
+    var buf: [64]u8 = undefined;
+    const max_links = Page.layout(.{
+        .cols = 80,
+        .rows = 24,
+        .hyperlink_bytes = std.math.maxInt(size.HyperlinkCountInt),
+    }).hyperlink_set_layout.cap - 1;
+    for (0..max_links) |i| {
+        stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b]8;;https://e/{d}\x07a\x1b]8;;\x07", .{i}));
+    }
+    const first = pages.pages.first.?.page();
+    try testing.expectEqual(max_links, first.hyperlink_set.count());
+
+    // More links on a second page.
+    while (pages.pages.first == pages.pages.last) stream.nextSlice("\r\n");
+    for (max_links..max_links + 100) |i| {
+        stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b]8;;https://e/{d}\x07a\x1b]8;;\x07", .{i}));
+    }
+
+    // At one column both pages reflow into one page, which starts with
+    // the first page's capacity. Its set fills, and growing it can't
+    // add room, so the reflow must move on to a new page.
+    try t.resize(alloc, .{ .cols = 1, .rows = 24 });
+
+    // Every link survived the reflow.
+    var link_cells: usize = 0;
+    var node_ = pages.pages.first;
+    while (node_) |node| : (node_ = node.next) {
+        const page = node.page();
+        try page.verifyIntegrity(alloc);
+        link_cells += page.hyperlinkCount();
+    }
+    try testing.expectEqual(max_links + 100, link_cells);
+}
