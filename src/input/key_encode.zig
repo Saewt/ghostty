@@ -842,12 +842,12 @@ fn ctrlSeq(
         'z' => 26,
         '~' => 30,
 
-        // These are purposely NOT handled here because of the fixterms
-        // specification: https://www.leonerd.org.uk/hacks/fixterms/
-        // These are processed as CSI u.
-        // 'i' => 0x09,
-        // 'm' => 0x0D,
-        // '[' => 0x1B,
+        // Preserve legacy shell controls only for matching layout text.
+        // A multi-byte character (e.g. Hungarian ő on the [ key) must
+        // still reach CSI u instead of becoming an unrelated control.
+        'i' => if (utf8.len == 1) 9 else null,
+        'm' => if (utf8.len == 1) 13 else null,
+        '[' => if (utf8.len == 1) 27 else null,
 
         else => null,
     };
@@ -2408,35 +2408,31 @@ test "legacy: alt+digit with modify other state 2 and macos-option-as-alt = fals
     try testing.expectEqualStrings("[", writer.buffered());
 }
 
-test "legacy: fixterm awkward letters" {
+test "mvx: legacy controls remain distinct from Kitty disambiguation" {
+    const cases = [_]struct { key.Key, []const u8, []const u8, []const u8 }{
+        .{ .key_i, "i", "\t", "\x1b[105;5u" },
+        .{ .key_m, "m", "\r", "\x1b[109;5u" },
+        .{ .bracket_left, "[", "\x1b", "\x1b[91;5u" },
+    };
+    for (cases) |case| {
+        const event: key.KeyEvent = .{
+            .key = case[0],
+            .mods = .{ .ctrl = true },
+            .utf8 = case[1],
+            .unshifted_codepoint = case[1][0],
+        };
+        var buf: [128]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        try encode(&writer, event, .{});
+        try testing.expectEqualStrings(case[2], writer.buffered());
+        writer.end = 0;
+        try encode(&writer, event, .{ .kitty_flags = .{ .disambiguate = true } });
+        try testing.expectEqualStrings(case[3], writer.buffered());
+    }
+}
+
+test "legacy: fixterm ctrl+shift+2" {
     var buf: [128]u8 = undefined;
-    {
-        var writer: std.Io.Writer = .fixed(&buf);
-        try legacy(&writer, .{
-            .key = .key_i,
-            .mods = .{ .ctrl = true },
-            .utf8 = "i",
-        }, .{});
-        try testing.expectEqualStrings("\x1b[105;5u", writer.buffered());
-    }
-    {
-        var writer: std.Io.Writer = .fixed(&buf);
-        try legacy(&writer, .{
-            .key = .key_m,
-            .mods = .{ .ctrl = true },
-            .utf8 = "m",
-        }, .{});
-        try testing.expectEqualStrings("\x1b[109;5u", writer.buffered());
-    }
-    {
-        var writer: std.Io.Writer = .fixed(&buf);
-        try legacy(&writer, .{
-            .key = .bracket_left,
-            .mods = .{ .ctrl = true },
-            .utf8 = "[",
-        }, .{});
-        try testing.expectEqualStrings("\x1b[91;5u", writer.buffered());
-    }
     {
         var writer: std.Io.Writer = .fixed(&buf);
         try legacy(&writer, .{
