@@ -374,6 +374,23 @@ pub const CoreText = struct {
     /// be used to build up the deferred fonts.
     pub fn discover(self: *const CoreText, alloc: Allocator, desc: Descriptor) !DiscoverIterator {
         _ = self;
+        const it = try matchingDescriptors(alloc, desc);
+        // On macOS 15 a character-set-only collection can be empty even
+        // for ASCII. Use CoreText's string fallback for unconstrained
+        // queries. A named family or style must still match the request.
+        if (it.list.len != 0 or desc.codepoint == 0 or desc.family != null or
+            desc.style != null or desc.bold or desc.italic or desc.monospace or
+            desc.variations.len != 0) return it;
+
+        const base = try (Descriptor{ .size = desc.size }).toCoreTextDescriptor();
+        defer base.release();
+        const font = try macos.text.Font.createWithFontDescriptor(base, 12);
+        defer font.release();
+        const match = try fontForCodepoint(font, desc) orelse return it;
+        return DiscoverIterator.single(alloc, match, desc.variations);
+    }
+
+    fn matchingDescriptors(alloc: Allocator, desc: Descriptor) !DiscoverIterator {
 
         // Build our pattern that we'll search for
         const ct_desc = try desc.toCoreTextDescriptor();
@@ -473,22 +490,10 @@ pub const CoreText = struct {
                 desc,
             ) orelse break :han;
 
-            // This is silly but our discover iterator needs a slice so
-            // we allocate here. This isn't a performance bottleneck but
-            // this is something we can optimize very easily...
-            const list = try alloc.alloc(*macos.text.FontDescriptor, 1);
-            errdefer alloc.free(list);
-            list[0] = han;
-
-            return DiscoverIterator{
-                .alloc = alloc,
-                .list = list,
-                .variations = desc.variations,
-                .i = 0,
-            };
+            return DiscoverIterator.single(alloc, han, desc.variations);
         }
 
-        const it = try self.discover(alloc, desc);
+        const it = try matchingDescriptors(alloc, desc);
 
         // If our normal discovery doesn't find anything and we have a specific
         // codepoint, then fallback to using CTFontCreateForString to find a
@@ -500,16 +505,7 @@ pub const CoreText = struct {
                 desc,
             ) orelse break :codepoint;
 
-            const list = try alloc.alloc(*macos.text.FontDescriptor, 1);
-            errdefer alloc.free(list);
-            list[0] = ct_desc;
-
-            return DiscoverIterator{
-                .alloc = alloc,
-                .list = list,
-                .variations = desc.variations,
-                .i = 0,
-            };
+            return DiscoverIterator.single(alloc, ct_desc, desc.variations);
         }
 
         return it;
@@ -564,6 +560,10 @@ pub const CoreText = struct {
             break :original try collection.getFace(.{ .style = .regular });
         };
 
+        return fontForCodepoint(original.font, desc);
+    }
+
+    fn fontForCodepoint(base: *macos.text.Font, desc: Descriptor) !?*macos.text.FontDescriptor {
         // We need it in utf8 format
         var buf: [4]u8 = undefined;
         const len = try std.unicode.utf8Encode(
@@ -591,7 +591,7 @@ pub const CoreText = struct {
         };
 
         // Get our font
-        const font = original.font.createForString(
+        const font = base.createForString(
             str,
             macos.foundation.Range.init(0, range_len),
         ) orelse return null;
@@ -904,6 +904,13 @@ pub const CoreText = struct {
         list: []const *macos.text.FontDescriptor,
         variations: []const Variation,
         i: usize,
+
+        fn single(alloc: Allocator, descriptor: *macos.text.FontDescriptor, variations: []const Variation) !DiscoverIterator {
+            errdefer descriptor.release();
+            const list = try alloc.alloc(*macos.text.FontDescriptor, 1);
+            list[0] = descriptor;
+            return .{ .alloc = alloc, .list = list, .variations = variations, .i = 0 };
+        }
 
         pub fn deinit(self: *DiscoverIterator) void {
             for (self.list) |desc| {
