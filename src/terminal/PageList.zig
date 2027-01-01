@@ -20265,7 +20265,7 @@ test "PageList resize reflow moves a row that packs worse on its own" {
         page.setHyperlink(rac.row, rac.cell, id) catch {
             page.hyperlink_set.release(page.memory, id);
             rac.cell.* = .{};
-            node = try s.increaseCapacity(node, .hyperlink_cells);
+            node = try s.increaseCapacity(node, .hyperlink_bytes);
             continue;
         };
         n += 1;
